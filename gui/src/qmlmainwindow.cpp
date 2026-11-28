@@ -6158,11 +6158,22 @@ void QmlMainWindow::updatePlacebo()
     schedule_frame_mixer_active.storeRelaxed(configuredFrameMixerEnabledForScheduling() ? 1 : 0);
 }
 
+int QmlMainWindow::frameGenerationSwapchainDepth() const
+{
+    return frame_generation_mode.loadAcquire() != 0 && bypass_frame_queue ? 2 : 1;
+}
+
 void QmlMainWindow::loadFrameGenerationSettings()
 {
     if (!settings)
         return;
     frame_generation_mode.storeRelease(settings->GetFrameGenerationMode());
+    // Frame generation switched on or off: the swapchain gets the matching depth.
+    const int depth_in_use = swapchain_depth_in_use.loadAcquire();
+    if (render_backend == RenderBackend::Vulkan && depth_in_use != 0 && depth_in_use != frameGenerationSwapchainDepth()) {
+        swapchain_recreate_pending.storeRelease(1);
+        scheduleUpdate(true, UpdateRequestReason::VSync);
+    }
     fg_max_prediction.store(settings->GetFrameGenerationMaxPrediction() / 100.0f);
     fg_threshold.store(settings->GetFrameGenerationThreshold() / 10.0f);
     fg_damping.store(settings->GetFrameGenerationDamping() / 100.0f);
@@ -6750,6 +6761,7 @@ FrameGenerationInfo QmlMainWindow::frameGenerationInfo() const
     info.pacer_cpu_us = fg_pace_thread ? fg_pace_thread->cpuUs() : 0;
     info.pacer_spin_us = fg_pace_thread ? fg_pace_thread->spinUs() : 0;
     info.render_cpu_us = render_cpu_us.load();
+    info.swapchain_depth = swapchain_depth_in_use.loadAcquire();
     info.process_cpu_us = processCpuUs();
     info.cpu_threads = qMax(1, QThread::idealThreadCount());
     if (backend) {
@@ -6978,7 +6990,13 @@ void QmlMainWindow::createSwapchain()
     surface_create_failures.storeRelease(0);
     surface_create_failure_first_us = 0;
 
-    const int swapchain_depth = 1;
+    // Frames the GPU may still be rendering when the next one is prepared.
+    // With 1 the CPU prepares a picture only after the GPU finished the
+    // previous one, so their times add up; with frame generation at high
+    // rates (5.6 ms per picture at 180 Hz) that is too much, so there the
+    // CPU may prepare the next picture while the GPU renders. The pacer
+    // submits at the display rate, so no pictures pile up.
+    const int swapchain_depth = frameGenerationSwapchainDepth();
     struct pl_vulkan_swapchain_params swapchain_params = {
         .surface = surface,
         // Prefer MAILBOX for vsync (lower) latency when supported).
@@ -6991,7 +7009,7 @@ void QmlMainWindow::createSwapchain()
     if (!placebo_swapchain && !settings->GetVSyncEnabled()) {
         qCWarning(chiakiGui) << "Immediate present mode unsupported, falling back to FIFO VSync";
         swapchain_params.present_mode = VK_PRESENT_MODE_FIFO_KHR;
-        swapchain_params.swapchain_depth = 1;
+        swapchain_params.swapchain_depth = swapchain_depth;
         placebo_swapchain = pl_vulkan_create_swapchain(placebo_vulkan, &swapchain_params);
         present_vsync_enabled = true;
     }
@@ -7006,6 +7024,7 @@ void QmlMainWindow::createSwapchain()
         << " swapchain_depth=" << swapchain_depth
         << " present_vsync_enabled=" << (present_vsync_enabled ? 1 : 0)
         << " created=" << (placebo_swapchain ? 1 : 0);
+    swapchain_depth_in_use.storeRelease(placebo_swapchain ? swapchain_depth : 0);
     if (!placebo_swapchain) {
         vk_funcs.vkDestroySurfaceKHR(placebo_vk_inst->instance, surface, nullptr);
         surface = VK_NULL_HANDLE;

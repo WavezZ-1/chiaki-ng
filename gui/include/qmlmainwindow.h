@@ -88,6 +88,7 @@ struct FrameGenerationInfo
     quint64 pacer_cpu_us = 0;    // CPU time of the pacer thread so far
     qint64 pacer_spin_us = 0;    // how long the pacer spins before a wake-up
     quint64 render_cpu_us = 0;   // CPU time of the render thread so far
+    int swapchain_depth = 0;     // frames the GPU may render ahead
     quint64 process_cpu_us = 0;  // CPU time of the whole program so far
     int cpu_threads = 1;         // logical CPU cores
     int decode_path = -1;        // -1 unknown, 0 CPU, 1 GPU + copy through RAM, 2 GPU only
@@ -419,6 +420,7 @@ private:
     void stopFrameGenGrid();
     void updateFrameGenPerformance(FrameGenerator *fg, qint64 now_us, double target_hz);
     void dispatchFrameGenRender();
+    int frameGenerationSwapchainDepth() const;
     static int frameGenerationDivisor(int mode, double display_hz);
     void updateFrameGenTimeline(FrameGenerator *fg, qint64 arrival_us);
     double frameGenGridInterval(FrameGenerator *fg) const;
@@ -522,6 +524,7 @@ private:
     float kept_frame_duration = 0.0f;
     AVFrame *fallback_frame = nullptr;
     QAtomicInteger<int> swapchain_recreate_pending = 0;
+    QAtomicInteger<int> swapchain_depth_in_use = 0; // 0 = no swapchain
     QAtomicInteger<int> vulkan_device_lost = 0;
     QAtomicInteger<int> renderer_cache_flush_pending = 0;
     QAtomicInteger<int> placebo_reset_pending = 0;

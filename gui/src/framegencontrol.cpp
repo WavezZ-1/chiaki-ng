@@ -588,6 +588,9 @@ void FrameGenControlWindow::refreshStats()
 		};
 		QString text = tr("%1 % gesamt").arg(share(info.process_cpu_us, last_info.process_cpu_us), 0, 'f', 1);
 		text += tr(" – Bildausgabe %1 %").arg(share(info.render_cpu_us, last_info.render_cpu_us), 0, 'f', 1);
+		const uint64_t presents = delta(info.video_presents, last_info.video_presents);
+		if (presents > 0)
+			text += tr(" (%1 ms je Bild)").arg(delta(info.render_cpu_us, last_info.render_cpu_us) / 1000.0 / presents, 0, 'f', 2);
 		if (info.paced)
 			text += tr(", Taktgeber %1 %").arg(share(info.pacer_cpu_us, last_info.pacer_cpu_us), 0, 'f', 1);
 		text += tr(" (Rest: Videodekodierung, Ton, Netzwerk)");
