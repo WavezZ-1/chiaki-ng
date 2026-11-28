@@ -1000,7 +1000,7 @@ DialogView {
 
                     C.ComboBox {
                         Layout.preferredWidth: 400
-                        model: [qsTr("Off"), qsTr("60 fps (replace repeated frames)"), qsTr("Up to 120 fps"), qsTr("Display refresh rate")]
+                        model: [qsTr("Off"), qsTr("Up to 60 fps"), qsTr("Up to 120 fps"), qsTr("Display refresh rate")]
                         currentIndex: Chiaki.settings.frameGenerationMode
                         onActivated: (index) => Chiaki.settings.frameGenerationMode = index
                     }

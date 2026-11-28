@@ -121,8 +121,9 @@ if (${Qt6WebEngineQuick_FOUND})
 endif()
 target_link_libraries(chiaki SDL2::SDL2)
 if(WIN32)
-	# timeBeginPeriod() for the frame generation pacer
-	target_link_libraries(chiaki winmm)
+	# timeBeginPeriod() for the frame generation pacer, the exact monitor
+	# refresh rate (QueryDisplayConfig)
+	target_link_libraries(chiaki winmm user32)
 endif()
 if(CHIAKI_ENABLE_SPEEX)
   target_link_libraries(chiaki PkgConfig::SpeexDSP)

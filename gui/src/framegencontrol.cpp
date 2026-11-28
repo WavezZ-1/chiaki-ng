@@ -68,12 +68,15 @@ FrameGenControlWindow::FrameGenControlWindow(QmlSettings *settings, QmlMainWindo
 	auto *mode_layout = new QVBoxLayout(mode_group);
 	mode_box = new QComboBox;
 	mode_box->addItem(tr("Aus"));
-	mode_box->addItem(tr("60 fps (doppelte Bilder ersetzen)"));
+	mode_box->addItem(tr("Bis 60 fps"));
 	mode_box->addItem(tr("Bis 120 fps"));
 	mode_box->addItem(tr("Bildschirmrate"));
-	mode_box->setToolTip(tr("Bei „Bis 120 fps“ und „Bildschirmrate“ entstehen zwischen zwei echten Bildern "
-	                        "mehrere berechnete. Das Bild wird flüssiger, die Steuerung reagiert "
-	                        "aber weiter im Takt des Spiels."));
+	mode_box->setToolTip(tr("Zwischen zwei echten Bildern entstehen berechnete, bis die gewählte Rate erreicht "
+	                        "ist. Die Rate richtet sich nach dem Monitor: Sie teilt seine Bildwiederholrate "
+	                        "glatt, damit jedes Bild gleich lange zu sehen ist (z. B. 144 Hz: 48 / 72 / 144 fps). "
+	                        "Kommt die Grafikkarte nicht hinterher, wird automatisch die nächstniedrigere "
+	                        "Rate genommen. Das Bild wird flüssiger, die Steuerung reagiert aber weiter im "
+	                        "Takt des Spiels."));
 	mode_layout->addWidget(mode_box);
 	method_box = new QComboBox;
 	method_box->addItem(tr("Zwischenbilder – sauberstes Bild"));
@@ -488,7 +491,13 @@ void FrameGenControlWindow::refreshStats()
 	const double late_ms = fires ? delta(info.pacer_late_us, last_info.pacer_late_us) / 1000.0 / fires : 0.0;
 	const double dispatch_ms = pace_renders ? delta(info.pacer_dispatch_us, last_info.pacer_dispatch_us) / 1000.0 / pace_renders : 0.0;
 
-	mode_box->setItemText(3, tr("Bildschirmrate (%1 Hz)").arg(qRound(info.display_hz)));
+	auto hz_text = [](double hz) {
+		// 59.94 -> "59.94", 60 -> "60"
+		return qAbs(hz - qRound(hz)) < 0.05 ? QString::number(qRound(hz)) : QString::number(hz, 'f', 2);
+	};
+	mode_box->setItemText(1, tr("Bis 60 fps (hier %1 fps)").arg(hz_text(info.mode_hz[1])));
+	mode_box->setItemText(2, tr("Bis 120 fps (hier %1 fps)").arg(hz_text(info.mode_hz[2])));
+	mode_box->setItemText(3, tr("Bildschirmrate (%1 fps)").arg(hz_text(info.mode_hz[3])));
 
 	picture_note->setVisible(info.picture_hdr);
 	if (info.picture_hdr)
@@ -520,6 +529,9 @@ void FrameGenControlWindow::refreshStats()
 		status = tr("Messe …");
 	else if (stream_fps < 1.0)
 		status = tr("Wartet auf Videobilder");
+	else if (info.paced && info.pass_through)
+		status = tr("Nicht nötig: das Spiel läuft schon mit %1 fps, Ziel sind %2 fps")
+		         .arg(qRound(game_fps)).arg(hz_text(info.target_hz));
 	else if (generated_fps >= 1.0)
 		status = tr("Aktiv: %1 → %2 fps").arg(qRound(game_fps)).arg(qRound(output_fps));
 	else
@@ -546,14 +558,18 @@ void FrameGenControlWindow::refreshStats()
 	else
 		gpu_label->setText(tr("%1 ms je berechnetem Bild, %2 ms Analyse je Bild")
 		                   .arg(predict_ms, 0, 'f', 2).arg(analyse_ms, 0, 'f', 2));
-	method_box->setEnabled(info.mode >= 2);
-	if (info.paced && info.delay_ms >= 0.5)
-		display_label->setText(tr("%1 Hz, Ziel %2 fps, Bild %3 ms später")
-		                       .arg(qRound(info.display_hz)).arg(qRound(info.target_hz)).arg(qRound(info.delay_ms)));
-	else if (info.paced)
-		display_label->setText(tr("%1 Hz, Ziel %2 fps").arg(qRound(info.display_hz)).arg(qRound(info.target_hz)));
-	else
-		display_label->setText(tr("%1 Hz").arg(qRound(info.display_hz)));
+	method_box->setEnabled(info.mode >= 1 && info.direct_mapping);
+	{
+		QString text = tr("%1 Hz").arg(hz_text(info.display_hz));
+		if (info.paced) {
+			text += tr(", Ziel %1 fps").arg(hz_text(info.target_hz));
+			if (info.slow_steps > 0)
+				text += tr(" (statt %1)").arg(hz_text(info.full_target_hz));
+			if (info.delay_ms >= 0.5)
+				text += tr(", Bild %1 ms später").arg(qRound(info.delay_ms));
+		}
+		display_label->setText(text);
+	}
 	if (!info.paced || !sampled)
 		pacer_label->setText(QStringLiteral("–"));
 	else
@@ -606,16 +622,15 @@ void FrameGenControlWindow::refreshStats()
 	                      : QStringLiteral("–"));
 
 	QString hint;
-	if (info.mode >= 2 && !info.direct_mapping)
-		hint = tr("Für mehr als 60 fps in chiaki-ng unter Settings → Video „Frame Delivery: Direct Mapping“ "
-		          "wählen (startet chiaki-ng neu). Bis dahin läuft der 60-fps-Modus.");
-	else if (info.mode >= 2 && info.display_hz <= 61.0)
-		hint = tr("Dieser Bildschirm meldet %1 Hz, mehr als 60 fps sind darauf nicht möglich. "
-		          "Liegt das Fenster auf dem richtigen Monitor?").arg(qRound(info.display_hz));
-	else if (info.mode == 1 && sampled && stream_fps >= 1.0 && stream_fps < 50.0)
-		hint = tr("Der Stream kommt nur mit %1 fps an. Der 60-fps-Modus braucht einen 60-fps-Stream "
-		          "(Settings → Stream „FPS“) – oder nimm „Bis 120 fps“ / „Bildschirmrate“.")
-		       .arg(qRound(stream_fps));
+	if (info.mode >= 1 && !info.direct_mapping)
+		hint = tr("Für Frame Generation in chiaki-ng unter Settings → Video „Frame Delivery: Direct Mapping“ "
+		          "wählen (startet chiaki-ng neu). Bis dahin werden nur doppelte Bilder ersetzt.");
+	else if (info.paced && info.slow_steps > 0)
+		hint = tr("Die Grafikkarte schafft %1 fps gerade nicht, deshalb automatisch %2 fps (gleichmäßig statt "
+		          "ruckelig). Später wird %1 fps noch einmal versucht.")
+		       .arg(hz_text(info.full_target_hz)).arg(hz_text(info.target_hz));
+	else if (info.paced && info.pass_through && info.mode < 3 && info.mode_hz[3] > info.target_hz + 1.0)
+		hint = tr("Für mehr Bilder „Bildschirmrate (%1 fps)“ wählen.").arg(hz_text(info.mode_hz[3]));
 	hint_label->setText(hint);
 	hint_label->setVisible(!hint.isEmpty());
 

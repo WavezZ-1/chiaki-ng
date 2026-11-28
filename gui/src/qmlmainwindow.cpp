@@ -49,6 +49,7 @@ extern "C" {
 #include <QQuickRenderControl>
 #include <QQuickGraphicsDevice>
 #include <QTimer>
+#include <QScreen>
 #include <QWaitCondition>
 #include <QProcess>
 #include <QProcessEnvironment>
@@ -5077,6 +5078,21 @@ void QmlMainWindow::doneOpenGLContextCurrent()
 
 void QmlMainWindow::init(Settings *settings, bool exit_app_on_stream_exit)
 {
+    // Follow the monitor's refresh rate: other monitor, changed rate. The
+    // timer also catches changes Qt does not report.
+    connect(this, &QWindow::screenChanged, this, [this](QScreen *new_screen) {
+        if (new_screen)
+            connect(new_screen, &QScreen::refreshRateChanged, this,
+                    &QmlMainWindow::updateFrameGenerationDisplayRate, Qt::UniqueConnection);
+        updateFrameGenerationDisplayRate();
+    });
+    if (screen())
+        connect(screen(), &QScreen::refreshRateChanged, this,
+                &QmlMainWindow::updateFrameGenerationDisplayRate, Qt::UniqueConnection);
+    auto *refresh_timer = new QTimer(this);
+    connect(refresh_timer, &QTimer::timeout, this, &QmlMainWindow::updateFrameGenerationDisplayRate);
+    refresh_timer->start(2000);
+
     bypass_frame_queue = settings->GetDirectFrameMapping();
     frame_generation_mode.storeRelease(settings->GetFrameGenerationMode());
     fg_max_prediction.store(settings->GetFrameGenerationMaxPrediction() / 100.0f);
@@ -6150,30 +6166,99 @@ void QmlMainWindow::loadFrameGenerationSettings()
     updateFrameGenerationDisplayRate();
 }
 
+// The exact refresh rate of the monitor the window is on, e.g. 59.94 or
+// 143.856 Hz (0 if unknown). Qt reports such rates as whole numbers (59,
+// 143), and pacing at 59 instead of 59.94 would miss a refresh about every
+// second.
+static double exactMonitorRefreshRate(WId window)
+{
+#ifdef Q_OS_WIN
+    HMONITOR monitor = MonitorFromWindow(reinterpret_cast<HWND>(window), MONITOR_DEFAULTTONEAREST);
+    MONITORINFOEXW monitor_info = {};
+    monitor_info.cbSize = sizeof(monitor_info);
+    if (!monitor || !GetMonitorInfoW(monitor, &monitor_info))
+        return 0.0;
+    UINT32 path_count = 0, mode_count = 0;
+    if (GetDisplayConfigBufferSizes(QDC_ONLY_ACTIVE_PATHS, &path_count, &mode_count) != ERROR_SUCCESS)
+        return 0.0;
+    std::vector<DISPLAYCONFIG_PATH_INFO> paths(path_count);
+    std::vector<DISPLAYCONFIG_MODE_INFO> modes(mode_count);
+    if (QueryDisplayConfig(QDC_ONLY_ACTIVE_PATHS, &path_count, paths.data(), &mode_count, modes.data(), nullptr)
+        != ERROR_SUCCESS)
+        return 0.0;
+    for (UINT32 i = 0; i < path_count; i++) {
+        DISPLAYCONFIG_SOURCE_DEVICE_NAME source = {};
+        source.header.type = DISPLAYCONFIG_DEVICE_INFO_GET_SOURCE_NAME;
+        source.header.size = sizeof(source);
+        source.header.adapterId = paths[i].sourceInfo.adapterId;
+        source.header.id = paths[i].sourceInfo.id;
+        if (DisplayConfigGetDeviceInfo(&source.header) != ERROR_SUCCESS)
+            continue;
+        if (wcscmp(source.viewGdiDeviceName, monitor_info.szDevice) != 0)
+            continue;
+        const DISPLAYCONFIG_RATIONAL rate = paths[i].targetInfo.refreshRate;
+        if (rate.Numerator == 0 || rate.Denominator == 0)
+            return 0.0;
+        return static_cast<double>(rate.Numerator) / rate.Denominator;
+    }
+#else
+    Q_UNUSED(window);
+#endif
+    return 0.0;
+}
+
 void QmlMainWindow::updateFrameGenerationDisplayRate()
 {
-    double hz = screen() ? screen()->refreshRate() : 60.0;
-    if (hz <= 1.0)
-        hz = 60.0;
+    // winId() would create the native window; before it exists, use Qt's value.
+    double hz = handle() ? exactMonitorRefreshRate(winId()) : 0.0;
+    if (hz <= 1.0) {
+        hz = screen() ? screen()->refreshRate() : 60.0;
+        if (hz <= 1.0)
+            hz = 60.0;
+        // A whole number just below a common rate is that rate's NTSC
+        // variant (59 = 59.94 Hz).
+        static const int common[] = {24, 30, 48, 60, 72, 75, 90, 100, 120, 144, 165, 180, 200, 240, 280, 300, 360};
+        for (int rate : common) {
+            if (qAbs(hz - (rate - 1)) < 0.01) {
+                hz = rate * 1000.0 / 1001.0;
+                break;
+            }
+        }
+    }
+    if (qAbs(fg_display_hz.load() - hz) > 0.001)
+        qCInfo(chiakiGui) << "Frame generation: display refresh rate" << hz << "Hz";
     fg_display_hz.store(hz);
+}
+
+int QmlMainWindow::frameGenerationDivisor(int mode, double display_hz)
+{
+    // Output rates divide the refresh rate evenly, so every picture stays on
+    // screen for the same number of refreshes: the highest such rate up to
+    // 60 (mode 1), up to 120 (mode 2), or the refresh rate itself (mode 3).
+    // E.g. 180 Hz -> 60 / 90 / 180, 144 Hz -> 48 / 72 / 144, 60 Hz -> 60.
+    if (display_hz <= 0.0)
+        return 0;
+    switch (mode) {
+    case 1:
+        return qMax(1, static_cast<int>(std::ceil(display_hz / 60.0 - 1e-3)));
+    case 2:
+        return qMax(1, static_cast<int>(std::ceil(display_hz / 120.0 - 1e-3)));
+    case 3:
+        return 1;
+    default:
+        return 0;
+    }
 }
 
 double QmlMainWindow::frameGenerationTargetHz(int mode) const
 {
+    // The rate actually aimed at: one step lower per time the GPU did not
+    // keep up (see updateFrameGenPerformance()).
     const double display_hz = fg_display_hz.load();
-    switch (mode) {
-    case 2:
-        // The highest rate up to 120 that divides the refresh rate evenly, so
-        // every picture stays on screen for the same number of refreshes
-        // (180 Hz -> 90, 240 Hz -> 120, 120 Hz -> 120).
-        if (display_hz <= 0.0)
-            return 0.0;
-        return display_hz / std::ceil(display_hz / 120.0 - 1e-3);
-    case 3:
-        return display_hz;
-    default:
+    const int divisor = frameGenerationDivisor(mode, display_hz);
+    if (divisor <= 0)
         return 0.0;
-    }
+    return display_hz / (divisor + fg_slow_steps.loadRelaxed());
 }
 
 FrameGenerator *QmlMainWindow::ensureFrameGenerator(pl_gpu gpu)
@@ -6228,19 +6313,23 @@ bool QmlMainWindow::applyFrameGeneration(pl_gpu gpu, const struct pl_frame *src,
 bool QmlMainWindow::handleDirectFrameGeneration(bool new_mapping, qint64 now_us)
 {
     pl_gpu gpu = placeboGpu();
-    const double target_hz = frameGenerationTargetHz(frame_generation_mode.loadAcquire());
-    if (target_hz <= 61.0) {
-        // 60 fps mode: only repeated stream frames are replaced.
+    const int mode = frame_generation_mode.loadAcquire();
+    const double display_hz = fg_display_hz.load();
+    if (mode != fg_slow_mode || qAbs(display_hz - fg_slow_display_hz) > 0.01) {
+        // Another mode or monitor: aim at its full rate again.
+        fg_slow_mode = mode;
+        fg_slow_display_hz = display_hz;
+        fg_slow_steps.storeRelaxed(0);
+        fg_slow_retry_s = 20.0;
+        fg_perf_window_us = 0;
+    }
+    const double target_hz = frameGenerationTargetHz(mode);
+    if (target_hz <= 0.0) {
         stopFrameGenGrid();
-        if (new_mapping) {
-            fg_direct_frame_valid = applyFrameGeneration(gpu, &direct_frame, static_cast<double>(now_us) / 1e6,
-                                                         fg_direct_tex.data(), &fg_direct_frame);
-        }
         return false;
     }
 
-    // Display-rate mode. Pictures are shown on a fixed grid of display-rate
-    // ticks that keeps running no matter when real frames arrive, so the
+    // Pictures are shown on a fixed grid of ticks at the target rate that keeps running no matter when real frames arrive, so the
     // output reaches the display rate although the stream's frames arrive
     // unevenly (network) or the game drops below its frame rate. The picture
     // of a tick at time T belongs to the game time T - delay on a smoothed
@@ -6308,7 +6397,14 @@ bool QmlMainWindow::handleDirectFrameGeneration(bool new_mapping, qint64 now_us)
         armFrameGenPacer(now_us);
         return true; // already shown
     }
+    // Ticks that came too late to be shown (the render ran late: the GPU or
+    // CPU does not keep up with the target).
+    if (fg_grid_armed_tick >= 0.0 && tick > fg_grid_armed_tick)
+        fg_perf_missed += static_cast<int>(tick - fg_grid_armed_tick);
+    fg_perf_shown++;
+    fg_grid_armed_tick = -1.0;
     fg_grid_last_tick = tick;
+    updateFrameGenPerformance(fg, now_us, target_hz);
     const double tick_time_us = static_cast<double>(fg_grid_origin_us) + tick * tick_us;
     if (fg_pending_arrival_us != 0) {
         const double interval = frameGenGridInterval(fg);
@@ -6343,8 +6439,13 @@ int QmlMainWindow::takeFrameGenArrival(FrameGenerator *fg, qint64 arrival_us, do
     updateFrameGenTimeline(fg, arrival_us);
     const double interval = frameGenGridInterval(fg);
     const bool interpolating = frameGenerationDelaySeconds(interval, target_hz) > 0.0;
+    // Nothing to generate if the game already runs about as fast as the
+    // target (e.g. a 60 fps game on a 60 Hz monitor): show its frames as
+    // they are.
+    const bool needed = interval > 0.0 && target_hz * interval >= 1.15;
+    fg_pass_through.store(interval > 0.0 && !needed);
     // Estimate the motion right away, before the tick that shows it.
-    const bool ready = fg_pace_thread && fg_tl_valid && interval > 0.0 && fg->canPredict()
+    const bool ready = needed && fg_pace_thread && fg_tl_valid && fg->canPredict()
         && fg->prepareMotion(interpolating);
     pl_gpu_flush(placeboGpu());
     fg_last_factor = -1.0f; // the next tick renders, as the frame pair changed
@@ -6379,6 +6480,60 @@ void QmlMainWindow::stopFrameGenGrid()
     fg_tl_valid = false;
     fg_tick_generated = false;
     fg_pending_arrival_us = 0;
+    fg_grid_armed_tick = -1.0;
+}
+
+void QmlMainWindow::updateFrameGenPerformance(FrameGenerator *fg, qint64 now_us, double target_hz)
+{
+    // Every 2 s: if more than 4 % of the ticks came too late, the GPU (or
+    // CPU) does not keep up with the target, and the output would stutter.
+    // Then aim at the next lower rate that still divides the refresh rate
+    // evenly. Later the higher rate is tried again, if the GPU time leaves
+    // room; each failed try waits twice as long before the next.
+    const FrameGeneratorStats st = fg->stats();
+    if (fg_perf_window_us == 0) {
+        fg_perf_window_us = now_us;
+        fg_perf_shown = 0;
+        fg_perf_missed = 0;
+        fg_perf_gpu_ns = st.gpu_generate_ns;
+        fg_perf_generated = st.generated;
+        return;
+    }
+    const double window_s = static_cast<double>(now_us - fg_perf_window_us) / 1e6;
+    if (window_s < 2.0)
+        return;
+    const int total = fg_perf_shown + fg_perf_missed;
+    const double missed_share = total > 0 ? static_cast<double>(fg_perf_missed) / total : 0.0;
+    const uint64_t generated = st.generated - fg_perf_generated;
+    const double gpu_ms = st.gpu_timers && generated > 0
+        ? static_cast<double>(st.gpu_generate_ns - fg_perf_gpu_ns) / 1e6 / generated : -1.0;
+    fg_perf_window_us = 0;
+
+    const int mode = frame_generation_mode.loadAcquire();
+    const double display_hz = fg_display_hz.load();
+    const int divisor = frameGenerationDivisor(mode, display_hz);
+    const int steps = fg_slow_steps.loadRelaxed();
+    const double interval = frameGenGridInterval(fg);
+    const bool enough = total >= target_hz * window_s * 0.5;
+    if (enough && missed_share > 0.04 && now_us - fg_slow_changed_us > 4000000) {
+        const double lower_hz = display_hz / (divisor + steps + 1);
+        if (interval > 0.0 && lower_hz * interval >= 1.15) {
+            fg_slow_steps.storeRelaxed(steps + 1);
+            fg_slow_changed_us = now_us;
+            qCInfo(chiakiGui) << "Frame generation: not keeping up with" << target_hz << "fps ("
+                              << qRound(missed_share * 100.0) << "% of the pictures late), now aiming at"
+                              << lower_hz << "fps";
+        }
+    } else if (steps > 0 && enough && missed_share < 0.005
+               && now_us - fg_slow_changed_us > static_cast<qint64>(fg_slow_retry_s * 1e6)) {
+        const double higher_period_ms = 1000.0 * (divisor + steps - 1) / display_hz;
+        if (gpu_ms < 0.0 || gpu_ms < 0.4 * higher_period_ms) {
+            fg_slow_steps.storeRelaxed(steps - 1);
+            fg_slow_changed_us = now_us;
+            fg_slow_retry_s = qMin(300.0, fg_slow_retry_s * 2.0);
+            qCInfo(chiakiGui) << "Frame generation: trying" << display_hz / (divisor + steps - 1) << "fps again";
+        }
+    }
 }
 
 void QmlMainWindow::updateFrameGenTimeline(FrameGenerator *fg, qint64 arrival_us)
@@ -6483,7 +6638,7 @@ void QmlMainWindow::armFrameGenPacer(qint64 now_us)
 {
     FrameGenerator *fg = frame_generator.load();
     const double target_hz = frameGenerationTargetHz(frame_generation_mode.loadAcquire());
-    if (!fg_pace_thread || !fg || fg_grid_origin_us == 0 || !fg_tl_valid || target_hz <= 61.0)
+    if (!fg_pace_thread || !fg || fg_grid_origin_us == 0 || !fg_tl_valid || target_hz <= 0.0)
         return;
     const double interval = frameGenGridInterval(fg);
     if (interval <= 0.0)
@@ -6502,6 +6657,7 @@ void QmlMainWindow::armFrameGenPacer(qint64 now_us)
     const double ahead_before = (game_us - tick_us - fg_tl_cur_us) / (interval * 1e6);
     if (ahead_before > fg_max_prediction.load() - 1e-3)
         return;
+    fg_grid_armed_tick = next_tick;
     fg_pace_thread->arm(static_cast<qint64>(std::llround(next_us)));
 }
 
@@ -6527,8 +6683,16 @@ FrameGenerationInfo QmlMainWindow::frameGenerationInfo() const
     info.mode = frame_generation_mode.loadAcquire();
     info.display_hz = fg_display_hz.load();
     info.target_hz = frameGenerationTargetHz(info.mode);
+    {
+        const int divisor = frameGenerationDivisor(info.mode, info.display_hz);
+        info.full_target_hz = divisor > 0 ? info.display_hz / divisor : 0.0;
+        for (int m = 1; m <= 3; m++)
+            info.mode_hz[m] = info.display_hz / qMax(1, frameGenerationDivisor(m, info.display_hz));
+    }
+    info.slow_steps = fg_slow_steps.loadRelaxed();
+    info.pass_through = fg_pass_through.load();
     info.direct_mapping = bypass_frame_queue;
-    info.paced = bypass_frame_queue && info.target_hz > 61.0;
+    info.paced = bypass_frame_queue && info.target_hz > 0.0;
     info.video_presents = fg_video_presents.loadRelaxed();
     info.pacer_fires = fg_pace_thread ? fg_pace_thread->fires() : 0;
     info.pacer_arms = fg_pace_thread ? fg_pace_thread->arms() : 0;
@@ -7506,7 +7670,7 @@ void QmlMainWindow::render()
     // on the stream's grid and cap the output at the stream rate.
     const bool frame_generation_paced = bypass_frame_queue && stream_active &&
         frame_generator.load() != nullptr &&
-        frameGenerationTargetHz(frame_generation_mode.loadAcquire()) > 61.0;
+        frameGenerationTargetHz(frame_generation_mode.loadAcquire()) > 0.0;
     const double present_submit_interval_s = frame_generation_paced
         ? 0.0
         : (timer_owned_playback ? present_interval_s : stream_interval_s);

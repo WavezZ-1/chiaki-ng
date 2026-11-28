@@ -59,9 +59,13 @@ class FrameGenPacerThread;
 // Snapshot of the frame generation state for the control window.
 struct FrameGenerationInfo
 {
-    int mode = 0;                // 0 off, 1 = 60 fps, 2 = 120 fps, 3 = display rate
+    int mode = 0;                // 0 off, 1 = up to 60 fps, 2 = up to 120 fps, 3 = display rate
     double display_hz = 60.0;
-    double target_hz = 0.0;      // output rate in display-rate modes (0 in 60 fps mode)
+    double target_hz = 0.0;      // output rate aimed at
+    double full_target_hz = 0.0; // the mode's rate before lowering it for a slow GPU
+    double mode_hz[4] = {0.0, 0.0, 0.0, 0.0}; // rate of each mode on this monitor
+    int slow_steps = 0;          // how many steps the rate was lowered because the GPU did not keep up
+    bool pass_through = false;   // the game already runs about as fast as the target
     bool direct_mapping = true;  // display-rate modes need direct frame mapping
     bool paced = false;          // display-rate mode is in effect
     double delay_ms = 0.0;       // how much later than the newest real frame pictures are shown
@@ -361,6 +365,20 @@ private:
     QAtomicInteger<quint64> fg_pace_renders = 0;
     QAtomicInteger<quint64> fg_pace_dispatch_us = 0;
     FrameGenPacerThread *fg_pace_thread = nullptr;
+    // Lowering the target when the GPU does not keep up (render thread,
+    // fg_slow_steps also read by the GUI)
+    QAtomicInteger<int> fg_slow_steps = 0;
+    int fg_slow_mode = -1;
+    double fg_slow_display_hz = 0.0;
+    double fg_slow_retry_s = 20.0;
+    qint64 fg_slow_changed_us = 0;
+    qint64 fg_perf_window_us = 0;
+    int fg_perf_shown = 0;
+    int fg_perf_missed = 0;
+    uint64_t fg_perf_gpu_ns = 0;
+    uint64_t fg_perf_generated = 0;
+    double fg_grid_armed_tick = -1.0;
+    std::atomic<bool> fg_pass_through{false};
     std::atomic<quint64> render_cpu_us{0};
     qint64 fg_unique_shown_us = 0; // render thread: when the newest real frame arrived
     // Display-rate grid (render thread): ticks at fg_grid_origin_us + n * fg_grid_tick_us
@@ -397,6 +415,8 @@ private:
     bool handleDirectFrameGeneration(bool new_mapping, qint64 now_us);
     void armFrameGenPacer(qint64 now_us);
     void stopFrameGenGrid();
+    void updateFrameGenPerformance(FrameGenerator *fg, qint64 now_us, double target_hz);
+    static int frameGenerationDivisor(int mode, double display_hz);
     void updateFrameGenTimeline(FrameGenerator *fg, qint64 arrival_us);
     double frameGenGridInterval(FrameGenerator *fg) const;
     int takeFrameGenArrival(FrameGenerator *fg, qint64 arrival_us, double target_hz);
