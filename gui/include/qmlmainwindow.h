@@ -370,14 +370,16 @@ private:
     QAtomicInteger<int> fg_slow_steps = 0;
     int fg_slow_mode = -1;
     double fg_slow_display_hz = 0.0;
-    double fg_slow_retry_s = 20.0;
+    double fg_slow_retry_s = 30.0;
     qint64 fg_slow_changed_us = 0;
     qint64 fg_perf_window_us = 0;
     int fg_perf_shown = 0;
     int fg_perf_missed = 0;
+    bool fg_perf_behind = false;
     uint64_t fg_perf_gpu_ns = 0;
     uint64_t fg_perf_generated = 0;
     double fg_grid_armed_tick = -1.0;
+    bool fg_grid_holding = true;   // the pacer waits on purpose (no new picture until the next real frame)
     std::atomic<bool> fg_pass_through{false};
     std::atomic<quint64> render_cpu_us{0};
     qint64 fg_unique_shown_us = 0; // render thread: when the newest real frame arrived
@@ -416,6 +418,7 @@ private:
     void armFrameGenPacer(qint64 now_us);
     void stopFrameGenGrid();
     void updateFrameGenPerformance(FrameGenerator *fg, qint64 now_us, double target_hz);
+    void dispatchFrameGenRender();
     static int frameGenerationDivisor(int mode, double display_hz);
     void updateFrameGenTimeline(FrameGenerator *fg, qint64 arrival_us);
     double frameGenGridInterval(FrameGenerator *fg) const;

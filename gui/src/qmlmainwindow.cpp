@@ -781,11 +781,19 @@ protected:
                 if (!has_pending_task)
                     drained.wakeAll();
             }
+            bool start_tick = false;
             if (owner) {
                 QMutexLocker locker(&mutex);
-                if (!has_pending_task)
+                if (!has_pending_task) {
                     owner->deferred_present_in_flight.storeRelease(0);
+                    // A frame generation tick that came while this present
+                    // was running is rendered right away.
+                    std::atomic_thread_fence(std::memory_order_seq_cst);
+                    start_tick = owner->fg_pace_fired_us.load() != 0;
+                }
             }
+            if (start_tick)
+                owner->dispatchFrameGenRender();
             if (owner) {
                 QMutexLocker locker(&mutex);
                 if (!has_pending_task) {
@@ -6320,8 +6328,9 @@ bool QmlMainWindow::handleDirectFrameGeneration(bool new_mapping, qint64 now_us)
         fg_slow_mode = mode;
         fg_slow_display_hz = display_hz;
         fg_slow_steps.storeRelaxed(0);
-        fg_slow_retry_s = 20.0;
+        fg_slow_retry_s = 30.0;
         fg_perf_window_us = 0;
+        fg_perf_behind = false;
     }
     const double target_hz = frameGenerationTargetHz(mode);
     if (target_hz <= 0.0) {
@@ -6389,18 +6398,18 @@ bool QmlMainWindow::handleDirectFrameGeneration(bool new_mapping, qint64 now_us)
     // presents if the UI changed.
     if (!pacer_tick)
         return true;
-    // The tick this render belongs to; its picture is for the tick's own time,
-    // so the steps between the pictures stay equal even if the render runs a
-    // little late.
-    const double tick = std::floor(static_cast<double>(now_us - fg_grid_origin_us) / tick_us + 0.5);
+    // The tick this render belongs to: the one the pacer woke up for (it
+    // wakes up just after the tick's time). Its picture is for the tick's
+    // own time, so the steps between the pictures stay equal even if the
+    // render starts late (e.g. after the previous present).
+    const double tick = std::floor(static_cast<double>(fired_us - fg_grid_origin_us) / tick_us + 0.5);
     if (tick <= fg_grid_last_tick) {
         armFrameGenPacer(now_us);
         return true; // already shown
     }
-    // Ticks that came too late to be shown (the render ran late: the GPU or
-    // CPU does not keep up with the target).
-    if (fg_grid_armed_tick >= 0.0 && tick > fg_grid_armed_tick)
-        fg_perf_missed += static_cast<int>(tick - fg_grid_armed_tick);
+    // Renders that start late are no loss as long as no tick has to be
+    // skipped (armFrameGenPacer() counts those): a render may wait for the
+    // previous present, which ends only with a refresh.
     fg_perf_shown++;
     fg_grid_armed_tick = -1.0;
     fg_grid_last_tick = tick;
@@ -6481,15 +6490,18 @@ void QmlMainWindow::stopFrameGenGrid()
     fg_tick_generated = false;
     fg_pending_arrival_us = 0;
     fg_grid_armed_tick = -1.0;
+    fg_grid_holding = true;
 }
 
 void QmlMainWindow::updateFrameGenPerformance(FrameGenerator *fg, qint64 now_us, double target_hz)
 {
-    // Every 2 s: if more than 4 % of the ticks came too late, the GPU (or
-    // CPU) does not keep up with the target, and the output would stutter.
-    // Then aim at the next lower rate that still divides the refresh rate
-    // evenly. Later the higher rate is tried again, if the GPU time leaves
-    // room; each failed try waits twice as long before the next.
+    // Every 2 s: if more than 5 % of the ticks had to be skipped in two
+    // windows in a row, the GPU (or CPU) does not keep up with the
+    // target, and the output would stutter. Then aim at the next lower rate
+    // that still divides the refresh rate evenly. Later the higher rate is
+    // tried again; each failed try waits twice as long before the next.
+    // (The GPU time is no guide for that: at a lower rate the GPU clocks
+    // down and every picture takes longer.)
     const FrameGeneratorStats st = fg->stats();
     if (fg_perf_window_us == 0) {
         fg_perf_window_us = now_us;
@@ -6504,9 +6516,6 @@ void QmlMainWindow::updateFrameGenPerformance(FrameGenerator *fg, qint64 now_us,
         return;
     const int total = fg_perf_shown + fg_perf_missed;
     const double missed_share = total > 0 ? static_cast<double>(fg_perf_missed) / total : 0.0;
-    const uint64_t generated = st.generated - fg_perf_generated;
-    const double gpu_ms = st.gpu_timers && generated > 0
-        ? static_cast<double>(st.gpu_generate_ns - fg_perf_gpu_ns) / 1e6 / generated : -1.0;
     fg_perf_window_us = 0;
 
     const int mode = frame_generation_mode.loadAcquire();
@@ -6515,7 +6524,10 @@ void QmlMainWindow::updateFrameGenPerformance(FrameGenerator *fg, qint64 now_us,
     const int steps = fg_slow_steps.loadRelaxed();
     const double interval = frameGenGridInterval(fg);
     const bool enough = total >= target_hz * window_s * 0.5;
-    if (enough && missed_share > 0.04 && now_us - fg_slow_changed_us > 4000000) {
+    const bool behind = enough && missed_share > 0.05;
+    const bool behind_before = fg_perf_behind;
+    fg_perf_behind = behind;
+    if (behind && behind_before && now_us - fg_slow_changed_us > 4000000) {
         const double lower_hz = display_hz / (divisor + steps + 1);
         if (interval > 0.0 && lower_hz * interval >= 1.15) {
             fg_slow_steps.storeRelaxed(steps + 1);
@@ -6524,15 +6536,13 @@ void QmlMainWindow::updateFrameGenPerformance(FrameGenerator *fg, qint64 now_us,
                               << qRound(missed_share * 100.0) << "% of the pictures late), now aiming at"
                               << lower_hz << "fps";
         }
-    } else if (steps > 0 && enough && missed_share < 0.005
+    } else if (steps > 0 && enough && missed_share < 0.01
                && now_us - fg_slow_changed_us > static_cast<qint64>(fg_slow_retry_s * 1e6)) {
-        const double higher_period_ms = 1000.0 * (divisor + steps - 1) / display_hz;
-        if (gpu_ms < 0.0 || gpu_ms < 0.4 * higher_period_ms) {
-            fg_slow_steps.storeRelaxed(steps - 1);
-            fg_slow_changed_us = now_us;
-            fg_slow_retry_s = qMin(300.0, fg_slow_retry_s * 2.0);
-            qCInfo(chiakiGui) << "Frame generation: trying" << display_hz / (divisor + steps - 1) << "fps again";
-        }
+        fg_slow_steps.storeRelaxed(steps - 1);
+        fg_slow_changed_us = now_us;
+        fg_slow_retry_s = qMin(300.0, fg_slow_retry_s * 2.0);
+        fg_perf_behind = false;
+        qCInfo(chiakiGui) << "Frame generation: trying" << display_hz / (divisor + steps - 1) << "fps again";
     }
 }
 
@@ -6644,31 +6654,70 @@ void QmlMainWindow::armFrameGenPacer(qint64 now_us)
     if (interval <= 0.0)
         return;
     const double tick_us = 1e6 / target_hz;
-    // The next tick not shown yet. One that is due right now (e.g. a real
-    // frame arrived just as it was due) is still shown, the wake-up then
-    // comes at once; one that is long over is skipped.
-    const double next_tick = qMax(std::floor(static_cast<double>(now_us - fg_grid_origin_us) / tick_us + 0.5),
-                                  fg_grid_last_tick + 1.0);
+    // The next tick not shown yet. One that is due or a little over (e.g. a
+    // real frame arrived just as it was due) is still shown, the wake-up
+    // then comes at once. Ticks over by more than a whole tick are skipped:
+    // the renders did not keep up (unless the pacer was holding on purpose).
+    double next_tick = fg_grid_last_tick + 1.0;
+    const double latest_due = std::floor(static_cast<double>(now_us - fg_grid_origin_us) / tick_us);
+    if (next_tick < latest_due) {
+        if (!fg_grid_holding)
+            fg_perf_missed += static_cast<int>(latest_due - next_tick);
+        next_tick = latest_due;
+    }
     const double next_us = static_cast<double>(fg_grid_origin_us) + next_tick * tick_us;
     // Past the newest real frame pictures are predicted up to the limit;
     // after that nothing changes until the next real frame, which arms the
     // pacer again. One more tick is allowed to reach the limit itself.
     const double game_us = next_us - frameGenerationDelaySeconds(interval, target_hz) * 1e6;
     const double ahead_before = (game_us - tick_us - fg_tl_cur_us) / (interval * 1e6);
-    if (ahead_before > fg_max_prediction.load() - 1e-3)
+    if (ahead_before > fg_max_prediction.load() - 1e-3) {
+        fg_grid_holding = true;
         return;
+    }
+    fg_grid_holding = false;
     fg_grid_armed_tick = next_tick;
     fg_pace_thread->arm(static_cast<qint64>(std::llround(next_us)));
 }
 
 void QmlMainWindow::requestFrameGenerationRender(qint64 fired_us)
 {
-    // Called from the pacer thread. Go to the GUI thread once and request the
-    // render right away (like a newly arrived frame) instead of queueing twice.
-    QMetaObject::invokeMethod(this, [this, fired_us]() {
-        fg_pace_fired_us.store(fired_us);
-        scheduleUpdate(true, UpdateRequestReason::PendingFrame);
-    }, Qt::QueuedConnection);
+    // Called from the pacer thread. The render is started on the render
+    // thread directly: the way through the GUI thread took milliseconds,
+    // a large part of a tick at high refresh rates. While the previous
+    // picture is still being presented, the render could not run anyway;
+    // the end of that present starts it (dispatchFrameGenRender()).
+    fg_pace_fired_us.store(fired_us);
+    std::atomic_thread_fence(std::memory_order_seq_cst);
+    if (render_backend == RenderBackend::Vulkan && vulkan_deferred_swap_enabled
+        && deferred_present_in_flight.loadAcquire() != 0)
+        return;
+    dispatchFrameGenRender();
+}
+
+void QmlMainWindow::dispatchFrameGenRender()
+{
+    // From any thread. Through the GUI thread only if the UI has to be
+    // synced first (that has to run there).
+    if (quick_need_sync.loadRelaxed() != 0) {
+        QMetaObject::invokeMethod(this, [this]() {
+            scheduleUpdate(true, UpdateRequestReason::PendingFrame);
+        }, Qt::QueuedConnection);
+        return;
+    }
+    {
+        QMutexLocker locker(&render_schedule_mutex);
+        if (render_scheduled) {
+            // The render that runs or is queued picks the tick up, or
+            // finalize_render() starts another one.
+            render_pending = true;
+            render_pending_during_cycle.fetchAndAddRelaxed(1);
+            return;
+        }
+        render_scheduled = true;
+    }
+    last_render_dispatch_us.storeRelease(static_cast<qint64>(chiaki_time_now_monotonic_us()));
+    QMetaObject::invokeMethod(quick_render, std::bind(&QmlMainWindow::render, this), Qt::QueuedConnection);
 }
 
 void QmlMainWindow::setPictureCompare(bool on)
@@ -7517,6 +7566,17 @@ void QmlMainWindow::render()
             render_scheduled = false;
             pending = render_pending;
             render_pending = false;
+        }
+        if (pending && fg_pace_fired_us.load() != 0 &&
+            !(render_backend == RenderBackend::Vulkan && vulkan_deferred_swap_enabled &&
+              deferred_present_in_flight.loadAcquire() != 0)) {
+            // A frame generation tick came during this render: start the
+            // next render right away instead of through the GUI thread. It
+            // takes a waiting video frame as well (as the GUI thread's
+            // update would).
+            queue_stored_frame_pending.fetchAndStoreRelaxed(0);
+            dispatchFrameGenRender();
+            return pending;
         }
         if (pending) {
             const int pending_during_cycle = render_pending_during_cycle.loadAcquire();
